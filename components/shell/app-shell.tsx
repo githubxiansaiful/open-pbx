@@ -468,15 +468,15 @@ export function AppShell({
   );
 
   return (
-    <div className="flex min-h-screen w-full overflow-x-hidden bg-canvas text-ink">
-      {/* Desktop Collapsible Sidebar */}
+    <div className="flex min-h-screen w-full overflow-x-clip bg-canvas text-ink">
+      {/* Desktop Fixed Collapsible Sidebar */}
       <aside
         className={cn(
-          "hidden shrink-0 border-r border-border bg-card transition-[width] duration-150 lg:block",
+          "fixed inset-y-0 left-0 z-40 hidden h-dvh border-r border-border bg-card transition-[width] duration-150 lg:block",
           collapsed ? "w-[68px]" : "w-[248px]",
         )}
       >
-        <div className="sticky top-0 h-screen">{renderSidebarContent(collapsed)}</div>
+        {renderSidebarContent(collapsed)}
       </aside>
 
       {/* Mobile Drawer */}
@@ -498,7 +498,12 @@ export function AppShell({
       ) : null}
 
       {/* Main Content Area */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div
+        className={cn(
+          "flex min-w-0 flex-1 flex-col transition-[padding-left] duration-150",
+          collapsed ? "lg:pl-[68px]" : "lg:pl-[248px]",
+        )}
+      >
         <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-border bg-card/95 px-3 backdrop-blur-xs sm:px-5">
           <div className="flex min-w-0 items-center gap-2">
             <button
