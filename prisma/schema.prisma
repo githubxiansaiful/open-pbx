@@ -300,6 +300,8 @@ model Extension {
   sipUsername           String             @db.VarChar(32)
   sipSecretEncrypted    String             @db.Text
   secretVersion         Int                @default(1)
+  webrtcSecretEncrypted String?            @db.Text
+  webrtcSecretVersion   Int                @default(1)
   voicemailEnabled      Boolean            @default(true)
   voicemailPinEncrypted String?            @db.Text
   outboundPermission    OutboundPermission @default(INTERNAL_ONLY)

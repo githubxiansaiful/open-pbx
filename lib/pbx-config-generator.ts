@@ -22,12 +22,19 @@ export interface ProvisionableExtension {
   callerIdNumber: string;
   sipUsername: string;
   sipSecret: string;
+  webrtcSecret?: string | null;
   voicemailEnabled: boolean;
   voicemailPin: string | null;
   outboundPermission?: OutboundPermissionLevel;
   maxContacts: number;
   webrtcEnabled?: boolean;
   enabled: boolean;
+}
+
+export interface ExpectedPjsipAuth {
+  objectName: string;
+  username: string;
+  passwordSha256: string;
 }
 
 export interface ProvisionableTrunk {
@@ -179,6 +186,7 @@ export interface GeneratedAsteriskBundle {
   enabledNumbers: string[];
   enabledWebrtcEndpoints: string[];
   enabledTrunkEndpoints: string[];
+  expectedAuths: ExpectedPjsipAuth[];
 }
 
 export interface ConfigValidationResult {
@@ -323,6 +331,13 @@ export function validateAndGenerateExtensionConfig(
       errors.push(
         `Extension ${ext.number}: SIP secret must be 12–64 safe characters without newlines or brackets.`,
       );
+    }
+    if (ext.webrtcEnabled !== false && ext.webrtcSecret !== undefined && ext.webrtcSecret !== null) {
+      if (!SAFE_SIP_SECRET_RE.test(ext.webrtcSecret) || hasUnsafeAsteriskChars(ext.webrtcSecret)) {
+        errors.push(
+          `Extension ${ext.number}: WebRTC secret must be 12–64 safe characters without newlines or brackets.`,
+        );
+      }
     }
     if (!Number.isInteger(ext.maxContacts) || ext.maxContacts < 1 || ext.maxContacts > 5) {
       errors.push(`Extension ${ext.number}: maxContacts must be an integer between 1 and 5.`);
@@ -600,9 +615,11 @@ export function validateAndGenerateExtensionConfig(
   ];
 
   const enabledWebrtcEndpoints: string[] = [];
+  const expectedAuths: ExpectedPjsipAuth[] = [];
 
   for (const ext of enabledSorted) {
     const perm: OutboundPermissionLevel = ext.outboundPermission ?? "INTERNAL_ONLY";
+    const effectiveWebrtcSecret = ext.webrtcSecret ?? ext.sipSecret;
     pjsipLines.push(`; --- Extension ${ext.number} (${ext.displayName}) ---`);
     pjsipLines.push(`[${ext.number}](lab-endpoint)`);
     pjsipLines.push(`context=from-internal-${perm}`);
@@ -621,6 +638,12 @@ export function validateAndGenerateExtensionConfig(
     pjsipLines.push(`max_contacts=${ext.maxContacts}`);
     pjsipLines.push("");
 
+    expectedAuths.push({
+      objectName: `${ext.number}-auth`,
+      username: ext.sipUsername,
+      passwordSha256: sha256(ext.sipSecret),
+    });
+
     if (ext.webrtcEnabled !== false) {
       const wrId = `${ext.number}-webrtc`;
       enabledWebrtcEndpoints.push(wrId);
@@ -636,10 +659,16 @@ export function validateAndGenerateExtensionConfig(
       pjsipLines.push("");
       pjsipLines.push(`[${wrId}-auth](lab-auth)`);
       pjsipLines.push(`username=${ext.sipUsername}-webrtc`);
-      pjsipLines.push(`password=${ext.sipSecret}`);
+      pjsipLines.push(`password=${effectiveWebrtcSecret}`);
       pjsipLines.push("");
       pjsipLines.push(`[${wrId}](webrtc-aor)`);
       pjsipLines.push("");
+
+      expectedAuths.push({
+        objectName: `${wrId}-auth`,
+        username: `${ext.sipUsername}-webrtc`,
+        passwordSha256: sha256(effectiveWebrtcSecret),
+      });
     }
   }
 
@@ -777,6 +806,12 @@ export function validateAndGenerateExtensionConfig(
       trunkLines.push(`username=${t.username}`);
       trunkLines.push(`password=${t.secret}`);
       trunkLines.push("");
+
+      expectedAuths.push({
+        objectName: `${epName}-auth`,
+        username: t.username,
+        passwordSha256: sha256(t.secret),
+      });
 
       if (t.providerType === "SIP_REGISTER") {
         trunkLines.push(`[${epName}-reg]`);
@@ -1215,6 +1250,7 @@ export function validateAndGenerateExtensionConfig(
       enabledNumbers: enabledSorted.map((e) => e.number),
       enabledWebrtcEndpoints,
       enabledTrunkEndpoints,
+      expectedAuths,
     },
   };
 }

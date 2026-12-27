@@ -115,11 +115,15 @@ export async function GET(req: NextRequest) {
     },
   });
 
+  const webrtcSecret = ext.webrtcSecretEncrypted
+    ? decryptSecret(ext.webrtcSecretEncrypted)
+    : decryptSecret(ext.sipSecretEncrypted);
+
   const payload: SoftphoneSessionPayload = {
     extensionNumber: ext.number,
     displayName: ext.displayName,
     sipUsername: `${ext.sipUsername}-webrtc`,
-    sipSecret: decryptSecret(ext.sipSecretEncrypted),
+    sipSecret: webrtcSecret,
     sipDomain,
     wsServerUrl: urls.wsServerUrl,
     wssServerUrl: urls.wssServerUrl,

@@ -53,7 +53,7 @@ export async function GET(req: NextRequest) {
     assignedMap.set(m.extensionNumber, list);
   }
 
-  // Strictly omit sipSecretEncrypted and voicemailPinEncrypted from list API!
+  // Strictly omit sipSecretEncrypted, webrtcSecretEncrypted, and voicemailPinEncrypted from list API!
   return apiOk(
     {
       agentReachable: live.reachable,
@@ -69,6 +69,8 @@ export async function GET(req: NextRequest) {
           callerIdNumber: row.callerIdNumber,
           sipUsername: row.sipUsername,
           secretVersion: row.secretVersion,
+          webrtcSecretVersion: row.webrtcSecretVersion,
+          webrtcEnabled: row.webrtcEnabled,
           voicemailEnabled: row.voicemailEnabled,
           hasVoicemailPin: Boolean(row.voicemailPinEncrypted),
           outboundPermission: row.outboundPermission,
@@ -139,6 +141,7 @@ export async function POST(req: NextRequest) {
   }
 
   const sipSecret = generateSipSecret(20);
+  const webrtcSecret = generateSipSecret(20);
   const vmPin = data.voicemailEnabled
     ? data.voicemailPin?.trim() || generateVoicemailPin(4)
     : null;
@@ -154,10 +157,13 @@ export async function POST(req: NextRequest) {
       sipUsername: data.number,
       sipSecretEncrypted: encryptSecret(sipSecret),
       secretVersion: 1,
+      webrtcSecretEncrypted: encryptSecret(webrtcSecret),
+      webrtcSecretVersion: 1,
       voicemailEnabled: data.voicemailEnabled,
       voicemailPinEncrypted: vmPin ? encryptSecret(vmPin) : null,
       outboundPermission: data.outboundPermission,
       maxContacts: data.maxContacts,
+      webrtcEnabled: data.webrtcEnabled,
       enabled: data.enabled,
     },
   });
@@ -176,12 +182,13 @@ export async function POST(req: NextRequest) {
       number: created.number,
       displayName: created.displayName,
       voicemailEnabled: created.voicemailEnabled,
+      webrtcEnabled: created.webrtcEnabled,
       outboundPermission: created.outboundPermission,
       enabled: created.enabled,
     },
   });
 
-  // One-time secret reveal on creation only
+  // One-time secret reveal on creation only (draft until applied to Asterisk)
   return apiOk(
     {
       extension: {
@@ -193,6 +200,8 @@ export async function POST(req: NextRequest) {
         callerIdNumber: created.callerIdNumber,
         sipUsername: created.sipUsername,
         secretVersion: created.secretVersion,
+        webrtcSecretVersion: created.webrtcSecretVersion,
+        webrtcEnabled: created.webrtcEnabled,
         voicemailEnabled: created.voicemailEnabled,
         hasVoicemailPin: Boolean(created.voicemailPinEncrypted),
         outboundPermission: created.outboundPermission,
@@ -205,9 +214,14 @@ export async function POST(req: NextRequest) {
         rttMs: null,
         updatedAt: created.updatedAt.toISOString(),
       },
+      appliedToAsterisk: false,
+      syncStatus: "PENDING_APPLY",
       oneTimeCredentials: {
+        scope: "sip" as const,
         sipUsername: created.sipUsername,
         sipSecret,
+        webrtcUsername: created.webrtcEnabled ? `${created.sipUsername}-webrtc` : null,
+        webrtcSecret: created.webrtcEnabled ? webrtcSecret : null,
         voicemailPin: vmPin,
         sipPort: Number(process.env.ASTERISK_SIP_PORT ?? "5062"),
       },

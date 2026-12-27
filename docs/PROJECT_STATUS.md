@@ -439,3 +439,28 @@ Phase 8 approved by user on 2026-12-28; Phase 9 completed below.
 Upon your approval, begin **Phase 10 — VPS staging and production**:
 1. Create Linux production/staging Docker Compose deployment (`docker-compose.prod.yml`), production Next.js + `pbx-agent` container Dockerfiles, Caddy reverse proxy with automatic HTTPS/WSS TLS, private management network, firewall (`ufw`) runbook, automated backup cron/systemd timer, and deployment/rollback runbooks (`docs/VPS_DEPLOYMENT_RUNBOOK.md`).
 2. Keep the existing live FreePBX VPS completely untouched; prepare isolated staging deployment artifacts ready for a separate staging hostname/instance and explicit user-approved cutover window.
+
+---
+
+## Post-Phase 9 Bug Fix — SIP Secret Rotation & Asterisk Config Synchronization (2026-12-28)
+
+### Root Causes Identified
+1. **Unapplied draft state masked by credential modal:** `POST /api/v1/extensions/[id]/rotate-secret` previously updated only PostgreSQL (`sipSecretEncrypted`, `secretVersion`) without deploying to Asterisk, while the dashboard immediately opened the one-time credential modal without indicating that the credential was still pending Asterisk apply.
+2. **Missing runtime PJSIP auth verification:** `ExtensionProvisioner.reloadAndVerify()` previously checked only `PJSIPShowEndpoints` (endpoint existence) and never verified loaded PJSIP auth objects or runtime credential hashes (`PJSIPShowAuths`) after module reload. Explicit rollback also omitted `-webrtc` and trunk endpoints from post-rollback verification.
+3. **Coupled SIP & WebRTC credentials:** `[<ext>-webrtc-auth]` previously reused `sipSecretEncrypted`, preventing independent rotation of desktop SIP vs. browser WebRTC credentials.
+
+### Implemented Fixes
+- **Schema & Migration** ([prisma/schema.prisma](../prisma/schema.prisma), [20261228235950_separate_sip_webrtc_secrets/migration.sql](../prisma/migrations/20261228235950_separate_sip_webrtc_secrets/migration.sql)): Added `Extension.webrtcSecretEncrypted` and `Extension.webrtcSecretVersion` so regular SIP and browser WebRTC credentials are independently generated, encrypted (AES-256-GCM), stored, and rotated.
+- **Generator & Runtime Auth Verification** ([lib/pbx-config-generator.ts](../lib/pbx-config-generator.ts), [services/pbx-agent/provisioner.ts](../services/pbx-agent/provisioner.ts)): Emits distinct `[<ext>-auth]` and `[<ext>-webrtc-auth]` credentials with SHA-256 `expectedAuths` descriptors; reloads `res_pjsip.so`, `pbx_config.so`, `app_voicemail.so`, and `app_queue.so` without restarting Asterisk; verifies both `PJSIPShowEndpoints` AND `PJSIPShowAuths` (via in-memory `timingSafeEqual` SHA-256 comparison — never logging plaintext passwords) on every apply and explicit rollback, rolling back automatically on any mismatch.
+- **Rotation API & Activation Status UX** ([app/api/v1/extensions/[id]/rotate-secret/route.ts](../app/api/v1/extensions/%5Bid%5D/rotate-secret/route.ts), [app/api/v1/softphone/session/route.ts](../app/api/v1/softphone/session/route.ts), [components/pbx/extensions-view.tsx](../components/pbx/extensions-view.tsx)): Supports independent `scope: "sip" | "webrtc"` rotation and atomic rotate-apply-verify (`applyNow: true` default), reports `appliedToAsterisk: true` only after Asterisk reload + runtime auth verification succeeds, displays explicit `Active & Verified` / `Pending Apply` / `Apply Rolled Back` / `Extension Disabled` states directly inside the one-time credential modal with an inline **Apply Changes to Asterisk** button when pending, and keeps active calls preserved during reloads.
+
+### Automated Regression Evidence
+- `npm run verify` — Passed (`eslint` 0 errors/warnings, `tsc --noEmit` 0 errors, **33/33 unit tests**, `next build` clean).
+- `npm run test:provisioning-sync` ([provisioning-sync-regression.test.mts](../tests/integration/provisioning-sync-regression.test.mts)) — Passed all live regression checks against PostgreSQL + `pbx-agent` + Asterisk 22:
+  - Extension `101` SIP rotation applied & verified live (`200 OK` new secret, `401` old secret), explicit rollback & re-apply verified, WebRTC credential unaffected.
+  - Extension `101` WebRTC rotation isolated and verified in Asterisk while regular SIP registration remained unaffected.
+  - Extension lifecycle (`create`, `edit`, `disable`, `enable`, draft-only rotation + manual apply, `delete`) verified end-to-end.
+  - Full provisioning pipeline verified in Asterisk runtime for SIP trunks, inbound/outbound routes, IVR, ring groups, queues, and business hours schedules.
+  - Asterisk container restart (`docker compose restart asterisk`) preserved rotated SIP & WebRTC credentials (`200 OK` new secret, `401` old secret).
+  - Zero plaintext SIP/WebRTC password exposure verified across list APIs, audit logs, revisions, and service logs.
+- **Manual MicroSIP Registration Verification:** **Pending user confirmation** (do not mark passed until confirmed manually with MicroSIP).

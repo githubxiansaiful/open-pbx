@@ -18,6 +18,7 @@
     "test:phase7": "node tests/integration/phase7-voicemail-recordings-reporting.test.mts",
     "test:phase8": "node tests/integration/phase8-browser-softphone.test.mts",
     "test:phase9": "node tests/integration/phase9-hardening-and-security.test.mts",
+    "test:provisioning-sync": "node tests/integration/provisioning-sync-regression.test.mts",
     "ops:restore-verify": "node scripts/restore-verify.mts",
     "ops:load-test": "node scripts/load-test.mts",
     "test:viewports": "node tests/integration/viewport-audit.mts",

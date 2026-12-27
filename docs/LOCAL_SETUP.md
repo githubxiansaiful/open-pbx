@@ -168,6 +168,9 @@ npm run dev
 
 # 4. Run live Phase 4 provisioning gate (create 103, register & call, reload during active call, rotate secret, injected failure rollback, delete dependency guard)
 npm run test:phase4
+
+# 5. Run live provisioning synchronization & SIP/WebRTC credential rotation regression suite (includes Asterisk container restart persistence)
+npm run test:provisioning-sync
 ```
 
 ## 9. Verified Phase 5 Routing & Trunk Management Commands

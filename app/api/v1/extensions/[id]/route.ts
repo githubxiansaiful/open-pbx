@@ -94,36 +94,39 @@ export async function PATCH(
     result: "SUCCESS",
     correlationId: requestId,
     ipAddress: getClientIp(req.headers),
-    metadata: {
-      number: fresh.number,
-      displayName: fresh.displayName,
-      voicemailEnabled: fresh.voicemailEnabled,
-      outboundPermission: fresh.outboundPermission,
-      enabled: fresh.enabled,
-      version: fresh.version,
-    },
-  });
+      metadata: {
+        number: fresh.number,
+        displayName: fresh.displayName,
+        voicemailEnabled: fresh.voicemailEnabled,
+        webrtcEnabled: fresh.webrtcEnabled,
+        outboundPermission: fresh.outboundPermission,
+        enabled: fresh.enabled,
+        version: fresh.version,
+      },
+    });
 
-  return apiOk(
-    {
-      id: fresh.id,
-      instanceId: fresh.instanceId,
-      number: fresh.number,
-      displayName: fresh.displayName,
-      callerIdName: fresh.callerIdName,
-      callerIdNumber: fresh.callerIdNumber,
-      sipUsername: fresh.sipUsername,
-      secretVersion: fresh.secretVersion,
-      voicemailEnabled: fresh.voicemailEnabled,
-      hasVoicemailPin: Boolean(fresh.voicemailPinEncrypted),
-      outboundPermission: fresh.outboundPermission,
-      maxContacts: fresh.maxContacts,
-      enabled: fresh.enabled,
-      version: fresh.version,
-      updatedAt: fresh.updatedAt.toISOString(),
-    },
-    requestId,
-  );
+    return apiOk(
+      {
+        id: fresh.id,
+        instanceId: fresh.instanceId,
+        number: fresh.number,
+        displayName: fresh.displayName,
+        callerIdName: fresh.callerIdName,
+        callerIdNumber: fresh.callerIdNumber,
+        sipUsername: fresh.sipUsername,
+        secretVersion: fresh.secretVersion,
+        webrtcSecretVersion: fresh.webrtcSecretVersion,
+        webrtcEnabled: fresh.webrtcEnabled,
+        voicemailEnabled: fresh.voicemailEnabled,
+        hasVoicemailPin: Boolean(fresh.voicemailPinEncrypted),
+        outboundPermission: fresh.outboundPermission,
+        maxContacts: fresh.maxContacts,
+        enabled: fresh.enabled,
+        version: fresh.version,
+        updatedAt: fresh.updatedAt.toISOString(),
+      },
+      requestId,
+    );
 }
 
 export async function DELETE(

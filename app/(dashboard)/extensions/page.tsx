@@ -68,6 +68,8 @@ async function ExtensionsContent() {
           callerIdNumber: row.callerIdNumber,
           sipUsername: row.sipUsername,
           secretVersion: row.secretVersion,
+          webrtcSecretVersion: row.webrtcSecretVersion,
+          webrtcEnabled: row.webrtcEnabled,
           voicemailEnabled: row.voicemailEnabled,
           hasVoicemailPin: Boolean(row.voicemailPinEncrypted),
           outboundPermission: row.outboundPermission,

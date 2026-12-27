@@ -96,6 +96,7 @@ export const createExtensionSchema = z.object({
     .or(z.literal("")),
   outboundPermission: outboundPermissionSchema.default("INTERNAL_ONLY"),
   maxContacts: z.number().int().min(1).max(5).default(2),
+  webrtcEnabled: z.boolean().default(true),
   enabled: z.boolean().default(true),
 });
 
@@ -116,8 +117,14 @@ export const updateExtensionSchema = z.object({
     .or(z.literal("")),
   outboundPermission: outboundPermissionSchema.optional(),
   maxContacts: z.number().int().min(1).max(5).optional(),
+  webrtcEnabled: z.boolean().optional(),
   enabled: z.boolean().optional(),
   version: z.number().int().min(1),
+});
+
+export const rotateExtensionSecretSchema = z.object({
+  scope: z.enum(["sip", "webrtc"]).default("sip"),
+  applyNow: z.boolean().default(true),
 });
 
 export const rollbackConfigSchema = z.object({

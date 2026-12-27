@@ -1,10 +1,12 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import type { Prisma, PrismaClient } from "@prisma/client";
-import { decryptSecret } from "../../lib/crypto.ts";
+import { decryptSecret, encryptSecret, generateSipSecret } from "../../lib/crypto.ts";
 import {
   validateAndGenerateExtensionConfig,
+  type ExpectedPjsipAuth,
   type GeneratedAsteriskBundle,
   type ManagedAsteriskFile,
   type ProvisionableAudioAsset,
@@ -53,6 +55,108 @@ function parseBlock(raw: string): AmiBlock {
     if (!(k in out)) out[k] = v;
   }
   return out;
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function hashesMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Extracts expected PJSIP endpoints and hashed auth credentials from archived snapshot
+ * configuration files so explicit rollbacks perform the same runtime verification as applies.
+ */
+function extractExpectedPjsipFromDir(dir: string): {
+  expectedEndpoints: string[];
+  expectedAuths: ExpectedPjsipAuth[];
+} {
+  const endpoints = new Set<string>();
+  const auths = new Map<string, { username: string; password: string }>();
+
+  for (const fileName of ["pjsip_endpoints.conf", "pjsip_trunks.conf"]) {
+    const filePath = path.join(dir, fileName);
+    if (!fs.existsSync(filePath)) continue;
+    const raw = fs.readFileSync(filePath, "utf8");
+
+    let currentSection: string | null = null;
+    let currentKind: "endpoint" | "auth" | "other" = "other";
+    let username = "";
+    let password = "";
+
+    const flush = () => {
+      if (!currentSection) return;
+      if (currentKind === "endpoint") {
+        endpoints.add(currentSection);
+      } else if (currentKind === "auth" && username) {
+        auths.set(currentSection, { username, password });
+      }
+    };
+
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith(";")) continue;
+
+      const secMatch = line.match(/^\[([^\]]+)\](?:\(([^)]*)\))?$/);
+      if (secMatch) {
+        flush();
+        const name = secMatch[1].trim();
+        const template = (secMatch[2] ?? "").trim();
+        if (template === "!") {
+          // Template definition, not a concrete runtime object
+          currentSection = null;
+          currentKind = "other";
+          username = "";
+          password = "";
+          continue;
+        }
+        currentSection = name;
+        username = "";
+        password = "";
+        if (template === "lab-endpoint" || template === "webrtc-endpoint") {
+          currentKind = "endpoint";
+        } else if (template === "lab-auth") {
+          currentKind = "auth";
+        } else {
+          currentKind = "other";
+        }
+        continue;
+      }
+
+      if (!currentSection) continue;
+      const eq = line.indexOf("=");
+      if (eq === -1) continue;
+      const key = line.slice(0, eq).trim();
+      const val = line.slice(eq + 1).trim();
+      if (key === "type") {
+        if (val === "endpoint") currentKind = "endpoint";
+        else if (val === "auth") currentKind = "auth";
+      } else if (key === "username") {
+        username = val;
+      } else if (key === "password") {
+        password = val;
+      }
+    }
+    flush();
+  }
+
+  return {
+    expectedEndpoints: Array.from(endpoints).sort((a, b) =>
+      a.localeCompare(b, undefined, { numeric: true }),
+    ),
+    expectedAuths: Array.from(auths.entries())
+      .map(([objectName, data]) => ({
+        objectName,
+        username: data.username,
+        passwordSha256: sha256Hex(data.password),
+      }))
+      .sort((a, b) => a.objectName.localeCompare(b.objectName, undefined, { numeric: true })),
+  };
 }
 
 class ProvisionAmiSession {
@@ -186,6 +290,33 @@ class ProvisionAmiSession {
     return found.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   }
 
+  /**
+   * Lists live PJSIP auth objects loaded in Asterisk memory.
+   * Passwords are immediately SHA-256 hashed so plaintext secrets are never logged or retained.
+   */
+  async listPjsipAuths(): Promise<ExpectedPjsipAuth[]> {
+    const id = this.send({ Action: "PJSIPShowAuths" });
+    const res = await this.waitFor((b) => b.ActionID === id && Boolean(b.Response), 6000);
+    if (res.Response !== "Success") {
+      throw new Error(`PJSIPShowAuths failed: ${res.Message ?? "unknown"}`);
+    }
+
+    const found: ExpectedPjsipAuth[] = [];
+    while (true) {
+      const ev = await this.waitFor((b) => b.ActionID === id && Boolean(b.Event), 6000);
+      if (ev.Event === "AuthList" && ev.ObjectName) {
+        found.push({
+          objectName: ev.ObjectName,
+          username: ev.Username ?? "",
+          passwordSha256: sha256Hex(ev.Password ?? ""),
+        });
+      } else if (ev.Event === "AuthListComplete") {
+        break;
+      }
+    }
+    return found.sort((a, b) => a.objectName.localeCompare(b.objectName, undefined, { numeric: true }));
+  }
+
   close(): void {
     if (this.socket) {
       try {
@@ -317,20 +448,33 @@ export class ExtensionProvisioner {
       }),
     ]);
 
-    const provisionable: ProvisionableExtension[] = rows.map((row) => ({
-      number: row.number,
-      displayName: row.displayName,
-      callerIdName: row.callerIdName,
-      callerIdNumber: row.callerIdNumber,
-      sipUsername: row.sipUsername,
-      sipSecret: decryptSecret(row.sipSecretEncrypted),
-      voicemailEnabled: row.voicemailEnabled,
-      voicemailPin: row.voicemailPinEncrypted ? decryptSecret(row.voicemailPinEncrypted) : null,
-      outboundPermission: row.outboundPermission,
-      maxContacts: row.maxContacts,
-      webrtcEnabled: row.webrtcEnabled,
-      enabled: row.enabled,
-    }));
+    const provisionable: ProvisionableExtension[] = [];
+    for (const row of rows) {
+      let webrtcEncrypted = row.webrtcSecretEncrypted;
+      if (!webrtcEncrypted) {
+        // Ensure every extension has an independent encrypted WebRTC credential
+        webrtcEncrypted = encryptSecret(generateSipSecret(20));
+        await this.prisma.extension.update({
+          where: { id: row.id },
+          data: { webrtcSecretEncrypted: webrtcEncrypted },
+        });
+      }
+      provisionable.push({
+        number: row.number,
+        displayName: row.displayName,
+        callerIdName: row.callerIdName,
+        callerIdNumber: row.callerIdNumber,
+        sipUsername: row.sipUsername,
+        sipSecret: decryptSecret(row.sipSecretEncrypted),
+        webrtcSecret: decryptSecret(webrtcEncrypted),
+        voicemailEnabled: row.voicemailEnabled,
+        voicemailPin: row.voicemailPinEncrypted ? decryptSecret(row.voicemailPinEncrypted) : null,
+        outboundPermission: row.outboundPermission,
+        maxContacts: row.maxContacts,
+        webrtcEnabled: row.webrtcEnabled,
+        enabled: row.enabled,
+      });
+    }
 
     const trunks: ProvisionableTrunk[] = trunkRows.map((t) => ({
       id: t.id,
@@ -469,6 +613,8 @@ export class ExtensionProvisioner {
       callerIdNumber: row.callerIdNumber,
       sipUsername: row.sipUsername,
       secretVersion: row.secretVersion,
+      webrtcSecretVersion: row.webrtcSecretVersion,
+      webrtcEnabled: row.webrtcEnabled,
       voicemailEnabled: row.voicemailEnabled,
       outboundPermission: row.outboundPermission,
       maxContacts: row.maxContacts,
@@ -581,7 +727,10 @@ export class ExtensionProvisioner {
     }
   }
 
-  private async reloadAndVerify(expectedEndpoints: readonly string[]): Promise<string[]> {
+  private async reloadAndVerify(
+    expectedEndpoints: readonly string[],
+    expectedAuths: readonly ExpectedPjsipAuth[],
+  ): Promise<{ verifiedEndpoints: string[]; verifiedAuths: string[] }> {
     const ami = new ProvisionAmiSession(
       this.amiHost,
       this.amiPort,
@@ -593,15 +742,48 @@ export class ExtensionProvisioner {
       for (const mod of RELOAD_MODULES) {
         await ami.reloadModule(mod);
       }
-      const loaded = await ami.listPjsipEndpoints();
-      const missing = expectedEndpoints.filter((ext) => !loaded.includes(ext));
-      const unexpected = loaded.filter((ext) => !expectedEndpoints.includes(ext));
-      if (missing.length > 0 || unexpected.length > 0) {
+
+      // 1. Verify active PJSIP endpoints
+      const loadedEndpoints = await ami.listPjsipEndpoints();
+      const missingEndpoints = expectedEndpoints.filter((ext) => !loadedEndpoints.includes(ext));
+      const unexpectedEndpoints = loadedEndpoints.filter((ext) => !expectedEndpoints.includes(ext));
+      if (missingEndpoints.length > 0 || unexpectedEndpoints.length > 0) {
         throw new Error(
-          `Post-reload verification mismatch (missing=[${missing.join(",")}], unexpected=[${unexpected.join(",")}])`,
+          `Post-reload endpoint verification mismatch (missing=[${missingEndpoints.join(",")}], unexpected=[${unexpectedEndpoints.join(",")}])`,
         );
       }
-      return loaded;
+
+      // 2. Verify active PJSIP auth objects & runtime credentials (in-memory SHA-256 comparison only)
+      const loadedAuths = await ami.listPjsipAuths();
+      const loadedAuthMap = new Map(loadedAuths.map((a) => [a.objectName, a]));
+      const expectedAuthNames = new Set(expectedAuths.map((a) => a.objectName));
+
+      const missingAuths: string[] = [];
+      const mismatchedAuths: string[] = [];
+      for (const exp of expectedAuths) {
+        const live = loadedAuthMap.get(exp.objectName);
+        if (!live) {
+          missingAuths.push(exp.objectName);
+          continue;
+        }
+        if (live.username !== exp.username || !hashesMatch(live.passwordSha256, exp.passwordSha256)) {
+          mismatchedAuths.push(exp.objectName);
+        }
+      }
+      const unexpectedAuths = loadedAuths
+        .filter((a) => !expectedAuthNames.has(a.objectName))
+        .map((a) => a.objectName);
+
+      if (missingAuths.length > 0 || unexpectedAuths.length > 0 || mismatchedAuths.length > 0) {
+        throw new Error(
+          `Post-reload PJSIP auth verification failed (missing=[${missingAuths.join(",")}], unexpected=[${unexpectedAuths.join(",")}], credentialMismatch=[${mismatchedAuths.join(",")}])`,
+        );
+      }
+
+      return {
+        verifiedEndpoints: loadedEndpoints,
+        verifiedAuths: loadedAuths.map((a) => a.objectName),
+      };
     } finally {
       ami.close();
     }
@@ -725,7 +907,10 @@ export class ExtensionProvisioner {
           ...bundle.enabledWebrtcEndpoints,
           ...bundle.enabledTrunkEndpoints,
         ];
-        const verifiedEndpoints = await this.reloadAndVerify(expectedPjsip);
+        const { verifiedEndpoints, verifiedAuths } = await this.reloadAndVerify(
+          expectedPjsip,
+          bundle.expectedAuths,
+        );
 
         // Persist known-good snapshot keyed by revision number for future explicit rollbacks
         const revSnapshotDir = path.join(this.generatedDir, ".snapshots", `rev-${nextRevisionNumber}`);
@@ -755,6 +940,7 @@ export class ExtensionProvisioner {
             revisionNumber: updatedRev.revisionNumber,
             configHash: updatedRev.configHash,
             verifiedEndpoints,
+            verifiedAuths,
           },
           params.correlationId,
         );
@@ -764,6 +950,8 @@ export class ExtensionProvisioner {
           rolledBack: false,
           revision: updatedRev,
           job: updatedJob,
+          verifiedEndpoints,
+          verifiedAuths,
         };
       } catch (applyErr) {
         const failureReason = applyErr instanceof Error ? applyErr.message : String(applyErr);
@@ -877,18 +1065,14 @@ export class ExtensionProvisioner {
         },
       });
 
-      const expectedSnapshot = Array.isArray(target.snapshotJson)
-        ? (target.snapshotJson as Array<{ number?: string; enabled?: boolean }>)
-            .filter((e) => e.enabled && e.number)
-            .map((e) => e.number!)
-        : [];
+      const { expectedEndpoints, expectedAuths } = extractExpectedPjsipFromDir(revSnapshotDir);
 
       try {
         this.restoreFromSnapshot(revSnapshotDir);
-        const verifiedEndpoints =
-          expectedSnapshot.length > 0
-            ? await this.reloadAndVerify(expectedSnapshot)
-            : (await this.reloadOnly(), []);
+        const { verifiedEndpoints, verifiedAuths } =
+          expectedEndpoints.length > 0
+            ? await this.reloadAndVerify(expectedEndpoints, expectedAuths)
+            : (await this.reloadOnly(), { verifiedEndpoints: [], verifiedAuths: [] });
 
         const now = new Date();
         const updatedJob = await this.prisma.configApplyJob.update({
@@ -918,11 +1102,12 @@ export class ExtensionProvisioner {
             status: "SUCCEEDED",
             revisionNumber: target.revisionNumber,
             verifiedEndpoints,
+            verifiedAuths,
           },
           params.correlationId,
         );
 
-        return { ok: true, revision: target, job: updatedJob };
+        return { ok: true, revision: target, job: updatedJob, verifiedEndpoints, verifiedAuths };
       } catch (err) {
         const failureReason = err instanceof Error ? err.message : String(err);
         await this.prisma.configApplyJob.update({

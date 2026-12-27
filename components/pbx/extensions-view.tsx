@@ -49,6 +49,8 @@ export interface ExtensionRowDto {
   callerIdNumber: string;
   sipUsername: string;
   secretVersion: number;
+  webrtcSecretVersion: number;
+  webrtcEnabled: boolean;
   voicemailEnabled: boolean;
   hasVoicemailPin: boolean;
   outboundPermission: "INTERNAL_ONLY" | "LOCAL" | "NATIONAL" | "INTERNATIONAL";
@@ -86,12 +88,31 @@ export interface ConfigApplyJobDto {
   finishedAt: string | null;
 }
 
+type CredentialSyncStatus =
+  | "APPLIED"
+  | "PENDING_APPLY"
+  | "APPLY_ROLLED_BACK"
+  | "EXTENSION_DISABLED";
+
 interface OneTimeCreds {
+  scope: "sip" | "webrtc" | "create";
   sipUsername: string;
   sipSecret: string;
+  webrtcUsername?: string | null;
+  webrtcSecret?: string | null;
   voicemailPin?: string | null;
   sipPort: number;
   reason: string;
+  syncStatus: CredentialSyncStatus;
+  appliedToAsterisk: boolean;
+  appliedRevisionNumber: number | null;
+  applyError: string | null;
+}
+
+interface DeployFeedback {
+  state: "running" | "succeeded" | "rolled_back" | "failed";
+  message: string;
+  revisionNumber?: number | null;
 }
 
 function presenceTone(state: string): StatusTone {
@@ -156,6 +177,7 @@ export function ExtensionsView({
     "INTERNAL_ONLY" | "LOCAL" | "NATIONAL" | "INTERNATIONAL"
   >("INTERNAL_ONLY");
   const [maxContacts, setMaxContacts] = useState("2");
+  const [webrtcEnabled, setWebrtcEnabled] = useState(true);
   const [enabled, setEnabled] = useState(true);
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -163,11 +185,14 @@ export function ExtensionsView({
   // One-time credentials reveal modal
   const [oneTimeCreds, setOneTimeCreds] = useState<OneTimeCreds | null>(null);
 
-  // Confirmation dialogs
+  // Confirmation dialogs & deploy progress state
   const [applyConfirmOpen, setApplyConfirmOpen] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [deployFeedback, setDeployFeedback] = useState<DeployFeedback | null>(null);
   const [validating, setValidating] = useState(false);
   const [rotateTarget, setRotateTarget] = useState<ExtensionRowDto | null>(null);
+  const [rotateScope, setRotateScope] = useState<"sip" | "webrtc">("sip");
+  const [rotateApplyNow, setRotateApplyNow] = useState(true);
   const [deleteTarget, setDeleteTarget] = useState<ExtensionRowDto | null>(null);
   const [rollbackTarget, setRollbackTarget] = useState<ConfigRevisionDto | null>(null);
   const [mutating, setMutating] = useState(false);
@@ -219,6 +244,7 @@ export function ExtensionsView({
     setVoicemailPin("");
     setOutboundPermission("INTERNAL_ONLY");
     setMaxContacts("2");
+    setWebrtcEnabled(true);
     setEnabled(true);
     setFormError(null);
     setFormOpen(true);
@@ -233,9 +259,16 @@ export function ExtensionsView({
     setVoicemailPin("");
     setOutboundPermission(ext.outboundPermission);
     setMaxContacts(String(ext.maxContacts));
+    setWebrtcEnabled(ext.webrtcEnabled);
     setEnabled(ext.enabled);
     setFormError(null);
     setFormOpen(true);
+  };
+
+  const openRotateModal = (ext: ExtensionRowDto) => {
+    setRotateTarget(ext);
+    setRotateScope("sip");
+    setRotateApplyNow(agentReachable && ext.enabled);
   };
 
   const handleSaveExtension = async (e: FormEvent) => {
@@ -254,6 +287,7 @@ export function ExtensionsView({
             ...(voicemailPin.trim() ? { voicemailPin: voicemailPin.trim() } : {}),
             outboundPermission,
             maxContacts: Number(maxContacts),
+            webrtcEnabled,
             enabled,
             version: editing.version,
           }),
@@ -264,9 +298,9 @@ export function ExtensionsView({
         }
         setFormOpen(false);
         pushToast({
-          variant: "success",
-          title: `Extension ${editing.number} saved`,
-          description: "Apply configuration to publish changes to Asterisk.",
+          variant: "info",
+          title: `Extension ${editing.number} saved as pending draft`,
+          description: "Click Apply Changes to Asterisk to activate these updates.",
         });
         await reloadAll();
       } else {
@@ -281,6 +315,7 @@ export function ExtensionsView({
             ...(voicemailPin.trim() ? { voicemailPin: voicemailPin.trim() } : {}),
             outboundPermission,
             maxContacts: Number(maxContacts),
+            webrtcEnabled,
             enabled,
           }),
         });
@@ -291,6 +326,8 @@ export function ExtensionsView({
             oneTimeCredentials: {
               sipUsername: string;
               sipSecret: string;
+              webrtcUsername?: string | null;
+              webrtcSecret?: string | null;
               voicemailPin: string | null;
               sipPort: number;
             };
@@ -302,13 +339,18 @@ export function ExtensionsView({
         }
         setFormOpen(false);
         setOneTimeCreds({
+          scope: "create",
           ...body.data.oneTimeCredentials,
           reason: `Extension ${body.data.extension.number} created`,
+          syncStatus: body.data.extension.enabled ? "PENDING_APPLY" : "EXTENSION_DISABLED",
+          appliedToAsterisk: false,
+          appliedRevisionNumber: null,
+          applyError: null,
         });
         pushToast({
-          variant: "success",
-          title: `Extension ${body.data.extension.number} created`,
-          description: "Copy the one-time SIP secret, then click Apply Changes to activate in Asterisk.",
+          variant: "info",
+          title: `Extension ${body.data.extension.number} created (pending apply)`,
+          description: "Save the one-time credentials and click Apply Changes to Asterisk to activate.",
         });
         await reloadAll();
       }
@@ -349,9 +391,13 @@ export function ExtensionsView({
     }
   };
 
-  const handleApply = async () => {
+  const handleApply = async (fromCredentialsModal = false) => {
     setApplying(true);
     setError(null);
+    setDeployFeedback({
+      state: "running",
+      message: "Staging files, reloading PJSIP/dialplan/voicemail, and verifying Asterisk runtime auth…",
+    });
     try {
       const res = await fetch("/api/v1/config/apply", {
         method: "POST",
@@ -360,17 +406,63 @@ export function ExtensionsView({
       });
       const body = (await res.json()) as {
         ok?: boolean;
-        data?: { revision?: { revisionNumber?: number } };
-        error?: { message?: string };
+        data?: {
+          revision?: { revisionNumber?: number };
+          verifiedAuths?: string[];
+          rolledBack?: boolean;
+        };
+        error?: {
+          message?: string;
+          details?: { result?: { rolledBack?: boolean } };
+        };
       };
       if (!res.ok || !body.ok) {
-        throw new Error(body.error?.message ?? "Apply failed and was rolled back.");
+        const rolledBack = Boolean(body.error?.details?.result?.rolledBack || res.status === 422);
+        const msg = body.error?.message ?? "Apply failed and was automatically rolled back.";
+        setDeployFeedback({
+          state: rolledBack ? "rolled_back" : "failed",
+          message: msg,
+        });
+        if (fromCredentialsModal) {
+          setOneTimeCreds((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  syncStatus: rolledBack ? "APPLY_ROLLED_BACK" : "PENDING_APPLY",
+                  appliedToAsterisk: false,
+                  applyError: msg,
+                }
+              : null,
+          );
+        }
+        throw new Error(msg);
       }
+
+      const revNum = body.data?.revision?.revisionNumber ?? null;
+      const authCount = body.data?.verifiedAuths?.length ?? 0;
       setApplyConfirmOpen(false);
+      setDeployFeedback({
+        state: "succeeded",
+        revisionNumber: revNum,
+        message: `Applied Revision #${revNum ?? "—"} and verified ${authCount > 0 ? `${authCount} runtime PJSIP auth object(s)` : "Asterisk runtime state"}.`,
+      });
+      if (fromCredentialsModal) {
+        setOneTimeCreds((prev) =>
+          prev
+            ? {
+                ...prev,
+                syncStatus: "APPLIED",
+                appliedToAsterisk: true,
+                appliedRevisionNumber: revNum,
+                applyError: null,
+              }
+            : null,
+        );
+      }
       pushToast({
         variant: "success",
-        title: `Configuration applied (Rev #${body.data?.revision?.revisionNumber ?? ""})`,
-        description: "Asterisk PJSIP, dialplan, and voicemail reloaded and verified.",
+        title: `Configuration applied & verified (Rev #${revNum ?? ""})`,
+        description: "Asterisk PJSIP endpoints and runtime auth credentials reloaded and verified.",
       });
       await reloadAll();
     } catch (err) {
@@ -387,36 +479,88 @@ export function ExtensionsView({
   const handleRotateSecret = async () => {
     if (!rotateTarget) return;
     setMutating(true);
+    if (rotateApplyNow && rotateTarget.enabled) {
+      setDeployFeedback({
+        state: "running",
+        message: `Rotating ${rotateScope === "webrtc" ? "WebRTC" : "SIP"} secret for ${rotateTarget.number}, reloading PJSIP, and verifying runtime auth…`,
+      });
+    }
     try {
       const res = await fetch(`/api/v1/extensions/${rotateTarget.id}/rotate-secret`, {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scope: rotateScope,
+          applyNow: rotateApplyNow && rotateTarget.enabled,
+        }),
       });
       const body = (await res.json()) as {
         ok?: boolean;
         data?: {
+          scope: "sip" | "webrtc";
+          syncStatus: CredentialSyncStatus;
+          appliedToAsterisk: boolean;
+          appliedRevisionNumber: number | null;
+          applyError: string | null;
           oneTimeCredentials: { sipUsername: string; sipSecret: string; sipPort: number };
         };
         error?: { message?: string };
       };
       if (!res.ok || !body.ok || !body.data) {
-        throw new Error(body.error?.message ?? "Failed to rotate SIP secret.");
+        throw new Error(body.error?.message ?? "Failed to rotate credential.");
       }
+
+      const d = body.data;
+      const scopeLabel = d.scope === "webrtc" ? "WebRTC" : "SIP";
       setOneTimeCreds({
-        ...body.data.oneTimeCredentials,
-        reason: `Rotated SIP secret for extension ${rotateTarget.number}`,
+        scope: d.scope,
+        ...d.oneTimeCredentials,
+        reason: `Rotated ${scopeLabel} secret for extension ${rotateTarget.number}`,
+        syncStatus: d.syncStatus,
+        appliedToAsterisk: d.appliedToAsterisk,
+        appliedRevisionNumber: d.appliedRevisionNumber,
+        applyError: d.applyError,
       });
+
+      if (d.appliedToAsterisk) {
+        setDeployFeedback({
+          state: "succeeded",
+          revisionNumber: d.appliedRevisionNumber,
+          message: `Rotated ${scopeLabel} secret for ${rotateTarget.number}, applied Revision #${d.appliedRevisionNumber ?? "—"}, and verified Asterisk runtime auth.`,
+        });
+        pushToast({
+          variant: "success",
+          title: `${scopeLabel} secret active in Asterisk (Rev #${d.appliedRevisionNumber ?? ""})`,
+          description: `Extension ${rotateTarget.number} runtime auth verified. Ready to register with the new password.`,
+        });
+      } else if (d.syncStatus === "APPLY_ROLLED_BACK") {
+        setDeployFeedback({
+          state: "rolled_back",
+          message: d.applyError ?? "Asterisk apply failed and was automatically rolled back.",
+        });
+        pushToast({
+          variant: "error",
+          title: `Credential saved, but Asterisk apply rolled back`,
+          description: d.applyError ?? "Asterisk is still using the previous password.",
+        });
+      } else {
+        setDeployFeedback(null);
+        pushToast({
+          variant: "info",
+          title: `${scopeLabel} secret rotated (pending apply)`,
+          description: "Not yet active in Asterisk. Click Apply Changes to Asterisk to activate.",
+        });
+      }
+
       setRotateTarget(null);
-      pushToast({
-        variant: "success",
-        title: `Rotated secret for ${rotateTarget.number}`,
-        description: "Apply configuration to activate the rotated credential in Asterisk.",
-      });
       await reloadAll();
     } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not rotate secret";
+      setDeployFeedback({ state: "failed", message: msg });
       pushToast({
         variant: "error",
         title: "Rotation failed",
-        description: err instanceof Error ? err.message : "Could not rotate secret",
+        description: msg,
       });
       setRotateTarget(null);
     } finally {
@@ -574,11 +718,44 @@ export function ExtensionsView({
               disabled={applying}
             >
               <UploadCloud className="h-3.5 w-3.5" />
-              {applying ? "Applying…" : "Apply to Asterisk"}
+              {applying ? "Applying…" : hasPending ? "Apply Changes to Asterisk" : "Re-Apply to Asterisk"}
             </Button>
           </div>
         ) : null}
       </div>
+
+      {deployFeedback ? (
+        <div
+          role="status"
+          className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-xs ${
+            deployFeedback.state === "running"
+              ? "border-blue-500/30 bg-blue-500/10 text-ink"
+              : deployFeedback.state === "succeeded"
+                ? "border-emerald-500/30 bg-emerald-500/10 text-ink"
+                : "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300"
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {deployFeedback.state === "running" ? (
+              <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-blue-600 dark:text-blue-400" />
+            ) : deployFeedback.state === "succeeded" ? (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-600 dark:text-red-400" />
+            )}
+            <span>{deployFeedback.message}</span>
+          </div>
+          {deployFeedback.state !== "running" ? (
+            <button
+              type="button"
+              onClick={() => setDeployFeedback(null)}
+              className="text-[11px] font-medium underline opacity-75 hover:opacity-100"
+            >
+              Dismiss
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {error ? <ErrorState description={error} /> : null}
 
@@ -655,7 +832,14 @@ export function ExtensionsView({
                     {ext.outboundPermission}
                   </td>
                   <td className="px-4 py-3 font-mono text-[11px] text-ink-muted">
-                    v{ext.secretVersion} (encrypted)
+                    <div>SIP v{ext.secretVersion} (encrypted)</div>
+                    {ext.webrtcEnabled ? (
+                      <div className="text-[10px] opacity-80">
+                        WebRTC v{ext.webrtcSecretVersion} (encrypted)
+                      </div>
+                    ) : (
+                      <div className="text-[10px] opacity-60">WebRTC off</div>
+                    )}
                   </td>
                   {canWrite ? (
                     <td className="px-4 py-3 text-right">
@@ -671,9 +855,9 @@ export function ExtensionsView({
                         <Button
                           variant="outline"
                           size="sm"
-                          onClick={() => setRotateTarget(ext)}
-                          aria-label={`Rotate SIP secret for extension ${ext.number}`}
-                          title="Rotate SIP secret"
+                          onClick={() => openRotateModal(ext)}
+                          aria-label={`Rotate credentials for extension ${ext.number}`}
+                          title="Rotate SIP or WebRTC secret"
                         >
                           <KeyRound className="h-3.5 w-3.5" />
                         </Button>
@@ -951,6 +1135,21 @@ export function ExtensionsView({
 
           <div className="flex items-center justify-between rounded-md border border-border p-3">
             <div>
+              <Label htmlFor="ext-webrtc-toggle">Enable Browser WebRTC Softphone</Label>
+              <p className="mt-0.5 text-[11px] text-ink-secondary">
+                Provisions an isolated `-webrtc` PJSIP endpoint with its own separate encrypted credential.
+              </p>
+            </div>
+            <Switch
+              id="ext-webrtc-toggle"
+              ariaLabel="Enable Browser WebRTC Softphone"
+              checked={webrtcEnabled}
+              onCheckedChange={setWebrtcEnabled}
+            />
+          </div>
+
+          <div className="flex items-center justify-between rounded-md border border-border p-3">
+            <div>
               <Label htmlFor="ext-enabled-toggle">Extension Enabled</Label>
               <p className="mt-0.5 text-[11px] text-ink-secondary">
                 Disabled extensions are excluded from generated Asterisk PJSIP config.
@@ -966,25 +1165,103 @@ export function ExtensionsView({
         </form>
       </Modal>
 
-      {/* One-time SIP Credentials Modal */}
+      {/* One-time Credentials Modal */}
       <Modal
         open={oneTimeCreds !== null}
         onClose={() => setOneTimeCreds(null)}
-        title={oneTimeCreds?.reason ?? "One-time SIP Credentials"}
-        description="Save these credentials now. SIP secrets are stored encrypted and are never displayed again in list views."
+        title={oneTimeCreds?.reason ?? "One-time Credentials"}
+        description="Save these credentials now. Secrets are stored encrypted and are never displayed again in list views."
         footer={
-          <Button variant="primary" onClick={() => setOneTimeCreds(null)}>
-            I have saved these credentials
-          </Button>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {oneTimeCreds &&
+            !oneTimeCreds.appliedToAsterisk &&
+            oneTimeCreds.syncStatus !== "EXTENSION_DISABLED" &&
+            canWrite &&
+            agentReachable ? (
+              <Button
+                variant="primary"
+                onClick={() => void handleApply(true)}
+                disabled={applying}
+              >
+                <UploadCloud className="h-3.5 w-3.5" />
+                {applying
+                  ? "Applying & verifying…"
+                  : oneTimeCreds.syncStatus === "APPLY_ROLLED_BACK"
+                    ? "Retry Apply to Asterisk"
+                    : "Apply Changes to Asterisk"}
+              </Button>
+            ) : null}
+            <Button
+              variant={oneTimeCreds?.appliedToAsterisk ? "primary" : "outline"}
+              onClick={() => setOneTimeCreds(null)}
+              disabled={applying}
+            >
+              I have saved these credentials
+            </Button>
+          </div>
         }
       >
         {oneTimeCreds ? (
           <div className="space-y-3 text-xs">
+            {/* Explicit Asterisk Activation Status Banner */}
+            {oneTimeCreds.appliedToAsterisk ? (
+              <div className="flex items-start gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3 text-emerald-900 dark:text-emerald-200">
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <div>
+                  <p className="font-semibold">
+                    Active &amp; Verified in Asterisk (Revision #{oneTimeCreds.appliedRevisionNumber ?? "—"})
+                  </p>
+                  <p className="mt-0.5 text-[11px] opacity-90">
+                    PJSIP reloaded without restarting Asterisk and runtime authentication was verified. You can register your SIP client immediately.
+                  </p>
+                </div>
+              </div>
+            ) : oneTimeCreds.syncStatus === "APPLY_ROLLED_BACK" ? (
+              <div className="flex items-start gap-2 rounded-md border border-red-500/30 bg-red-500/10 p-3 text-red-900 dark:text-red-200">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                <div>
+                  <p className="font-semibold">Apply Failed — Asterisk Automatically Rolled Back</p>
+                  <p className="mt-0.5 text-[11px] opacity-90">
+                    {oneTimeCreds.applyError ??
+                      "The new password is saved in PostgreSQL, but Asterisk is still using the previous configuration."}
+                  </p>
+                </div>
+              </div>
+            ) : oneTimeCreds.syncStatus === "EXTENSION_DISABLED" ? (
+              <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-amber-950 dark:text-amber-200">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div>
+                  <p className="font-semibold">Extension Disabled — Not Active in Asterisk</p>
+                  <p className="mt-0.5 text-[11px] opacity-90">
+                    {oneTimeCreds.applyError ??
+                      "Enable this extension and click Apply Changes to Asterisk before attempting SIP registration."}
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-amber-950 dark:text-amber-200">
+                <UploadCloud className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div>
+                  <p className="font-semibold">Pending Apply — Not Yet Active in Asterisk</p>
+                  <p className="mt-0.5 text-[11px] opacity-90">
+                    {oneTimeCreds.applyError ??
+                      "This password is saved in PostgreSQL only. Click Apply Changes to Asterisk below before testing SIP registration."}
+                  </p>
+                </div>
+              </div>
+            )}
+
             <div className="flex items-center justify-between rounded-md border border-border bg-subtle px-3 py-2">
               <div>
-                <p className="text-[11px] text-ink-muted">SIP Username / Server Port</p>
+                <p className="text-[11px] text-ink-muted">
+                  {oneTimeCreds.scope === "webrtc"
+                    ? "WebRTC Username"
+                    : "SIP Username / Server Port"}
+                </p>
                 <p className="font-mono font-semibold text-ink">
-                  {oneTimeCreds.sipUsername} (UDP :{oneTimeCreds.sipPort})
+                  {oneTimeCreds.scope === "webrtc"
+                    ? oneTimeCreds.sipUsername
+                    : `${oneTimeCreds.sipUsername} (UDP :${oneTimeCreds.sipPort})`}
                 </p>
               </div>
               <Button
@@ -997,7 +1274,11 @@ export function ExtensionsView({
             </div>
             <div className="flex items-center justify-between rounded-md border border-border bg-subtle px-3 py-2">
               <div className="min-w-0">
-                <p className="text-[11px] text-ink-muted">SIP Password (One-time display)</p>
+                <p className="text-[11px] text-ink-muted">
+                  {oneTimeCreds.scope === "webrtc"
+                    ? "WebRTC Password (One-time display)"
+                    : "SIP Password (One-time display)"}
+                </p>
                 <p className="truncate font-mono font-semibold text-ink">
                   {oneTimeCreds.sipSecret}
                 </p>
@@ -1005,11 +1286,35 @@ export function ExtensionsView({
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => copyText("SIP secret", oneTimeCreds.sipSecret)}
+                onClick={() =>
+                  copyText(
+                    oneTimeCreds.scope === "webrtc" ? "WebRTC secret" : "SIP secret",
+                    oneTimeCreds.sipSecret,
+                  )
+                }
               >
                 <Copy className="h-3.5 w-3.5" />
               </Button>
             </div>
+            {oneTimeCreds.webrtcUsername && oneTimeCreds.webrtcSecret ? (
+              <div className="flex items-center justify-between rounded-md border border-border bg-subtle px-3 py-2">
+                <div className="min-w-0">
+                  <p className="text-[11px] text-ink-muted">
+                    Browser WebRTC Credential ({oneTimeCreds.webrtcUsername})
+                  </p>
+                  <p className="truncate font-mono font-semibold text-ink">
+                    {oneTimeCreds.webrtcSecret}
+                  </p>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => copyText("WebRTC secret", oneTimeCreds.webrtcSecret!)}
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            ) : null}
             {oneTimeCreds.voicemailPin ? (
               <div className="flex items-center justify-between rounded-md border border-border bg-subtle px-3 py-2">
                 <div>
@@ -1033,23 +1338,111 @@ export function ExtensionsView({
       <ConfirmDialog
         open={applyConfirmOpen}
         onClose={() => setApplyConfirmOpen(false)}
-        onConfirm={handleApply}
+        onConfirm={() => void handleApply(false)}
         title="Apply configuration to Asterisk?"
-        description="Stages deterministic PJSIP, dialplan, and voicemail files, snapshots the previous known-good config, reloads res_pjsip.so / pbx_config.so / app_voicemail.so without restarting Asterisk, and automatically rolls back if verification fails."
-        confirmLabel="Publish & Reload"
+        description="Stages deterministic PJSIP, dialplan, and voicemail files, snapshots the previous known-good config, reloads res_pjsip.so / pbx_config.so / app_voicemail.so / app_queue.so without restarting Asterisk, verifies runtime endpoints and auth credentials, and automatically rolls back if verification fails."
+        confirmLabel="Publish & Verify"
         loading={applying}
       />
 
-      {/* Confirm Secret Rotation Dialog */}
-      <ConfirmDialog
+      {/* Rotate SIP / WebRTC Credential Modal */}
+      <Modal
         open={rotateTarget !== null}
-        onClose={() => setRotateTarget(null)}
-        onConfirm={handleRotateSecret}
-        title={`Rotate SIP secret for extension ${rotateTarget?.number ?? ""}?`}
-        description="Generates a new 20-character SIP password. Once applied to Asterisk, existing SIP phones using the old password will need the new secret to re-register."
-        confirmLabel="Rotate secret"
-        loading={mutating}
-      />
+        onClose={() => (mutating ? undefined : setRotateTarget(null))}
+        title={`Rotate credentials for extension ${rotateTarget?.number ?? ""}`}
+        description="Regular SIP (MicroSIP / desk phones) and Browser WebRTC credentials are isolated and rotated independently."
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setRotateTarget(null)} disabled={mutating}>
+              Cancel
+            </Button>
+            <Button variant="primary" onClick={() => void handleRotateSecret()} disabled={mutating}>
+              <KeyRound className="h-3.5 w-3.5" />
+              {mutating
+                ? rotateApplyNow && rotateTarget?.enabled
+                  ? "Rotating & verifying…"
+                  : "Rotating…"
+                : rotateApplyNow && rotateTarget?.enabled
+                  ? `Rotate & Apply ${rotateScope === "webrtc" ? "WebRTC" : "SIP"} Secret`
+                  : `Rotate ${rotateScope === "webrtc" ? "WebRTC" : "SIP"} Draft`}
+            </Button>
+          </>
+        }
+      >
+        {rotateTarget ? (
+          <div className="space-y-3 text-xs">
+            <div className="space-y-2">
+              <p className="font-medium text-ink">Select credential to rotate</p>
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-border p-3 hover:bg-hover/60">
+                <input
+                  type="radio"
+                  name="rotate-scope"
+                  value="sip"
+                  checked={rotateScope === "sip"}
+                  onChange={() => setRotateScope("sip")}
+                  className="mt-0.5"
+                />
+                <div>
+                  <p className="font-medium text-ink">
+                    Regular SIP Secret (<span className="font-mono">{rotateTarget.sipUsername}</span> · v{rotateTarget.secretVersion})
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-ink-secondary">
+                    Used by MicroSIP, Zoiper, and desk phones. Does not affect Browser WebRTC credentials.
+                  </p>
+                </div>
+              </label>
+
+              <label
+                className={`flex items-start gap-2.5 rounded-md border border-border p-3 ${
+                  rotateTarget.webrtcEnabled
+                    ? "cursor-pointer hover:bg-hover/60"
+                    : "cursor-not-allowed opacity-55"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="rotate-scope"
+                  value="webrtc"
+                  checked={rotateScope === "webrtc"}
+                  disabled={!rotateTarget.webrtcEnabled}
+                  onChange={() => setRotateScope("webrtc")}
+                  className="mt-0.5"
+                />
+                <div>
+                  <p className="font-medium text-ink">
+                    Browser WebRTC Secret (<span className="font-mono">{rotateTarget.sipUsername}-webrtc</span> · v{rotateTarget.webrtcSecretVersion})
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-ink-secondary">
+                    {rotateTarget.webrtcEnabled
+                      ? "Used by the in-browser softphone over WSS. Does not affect MicroSIP or desk phones."
+                      : "WebRTC is disabled on this extension."}
+                  </p>
+                </div>
+              </label>
+            </div>
+
+            <div className="flex items-center justify-between rounded-md border border-border bg-subtle/60 p-3">
+              <div>
+                <Label htmlFor="rotate-apply-now">Apply &amp; verify in Asterisk immediately</Label>
+                <p className="mt-0.5 text-[11px] text-ink-secondary">
+                  {!rotateTarget.enabled
+                    ? "Extension is disabled; credential will be saved as draft only."
+                    : !agentReachable
+                      ? "PBX Agent is offline; credential will be saved as pending draft."
+                      : "Reloads PJSIP without restarting Asterisk and verifies the new auth password in memory."}
+                </p>
+              </div>
+              <Switch
+                id="rotate-apply-now"
+                ariaLabel="Apply and verify in Asterisk immediately"
+                checked={rotateApplyNow && agentReachable && rotateTarget.enabled}
+                disabled={!agentReachable || !rotateTarget.enabled}
+                onCheckedChange={setRotateApplyNow}
+              />
+            </div>
+          </div>
+        ) : null}
+      </Modal>
 
       {/* Confirm Delete Dialog */}
       <ConfirmDialog

@@ -83,3 +83,57 @@ test("Asterisk generator rejects dialplan injection, newlines, wildcards, duplic
   });
   assert.equal(allDisabled.valid, false);
 });
+
+test("SIP and WebRTC credentials remain strictly separated in generated PJSIP auth config", () => {
+  const sipSecret = "SipOnlyPassword12345";
+  const webrtcSecret = "WebRtcOnlyPass678901";
+
+  const res = validateAndGenerateExtensionConfig(
+    [
+      sampleExt("101", {
+        sipSecret,
+        webrtcSecret,
+        webrtcEnabled: true,
+      }),
+      sampleExt("102", {
+        sipSecret: "Ext102SipSecret12345",
+        webrtcSecret: "Ext102WebRtcSec67890",
+        webrtcEnabled: false,
+      }),
+    ],
+    { externalIp: "127.0.0.1" },
+  );
+
+  assert.equal(res.valid, true);
+  const pjsip = res.bundle!.files["pjsip_endpoints.conf"];
+
+  // Verify [101-auth] uses sipSecret and [101-webrtc-auth] uses webrtcSecret
+  const auth101Block = pjsip.slice(pjsip.indexOf("[101-auth]"), pjsip.indexOf("[101](lab-aor)"));
+  const auth101WebrtcBlock = pjsip.slice(
+    pjsip.indexOf("[101-webrtc-auth]"),
+    pjsip.indexOf("[101-webrtc](webrtc-aor)"),
+  );
+  assert.match(auth101Block, new RegExp(`password=${sipSecret}`));
+  assert.doesNotMatch(auth101Block, new RegExp(`password=${webrtcSecret}`));
+  assert.match(auth101WebrtcBlock, new RegExp(`password=${webrtcSecret}`));
+  assert.doesNotMatch(auth101WebrtcBlock, new RegExp(`password=${sipSecret}`));
+
+  // Verify expectedAuths contains SHA-256 hashes (never plaintext) and excludes disabled WebRTC for 102
+  const authNames = res.bundle!.expectedAuths.map((a) => a.objectName);
+  assert.deepEqual(authNames, ["101-auth", "101-webrtc-auth", "102-auth"]);
+  const sipHash = crypto.createHash("sha256").update(sipSecret).digest("hex");
+  const wrHash = crypto.createHash("sha256").update(webrtcSecret).digest("hex");
+  assert.equal(res.bundle!.expectedAuths[0].passwordSha256, sipHash);
+  assert.equal(res.bundle!.expectedAuths[1].passwordSha256, wrHash);
+  assert.notEqual(
+    res.bundle!.expectedAuths[0].passwordSha256,
+    res.bundle!.expectedAuths[1].passwordSha256,
+  );
+
+  // Unsafe characters in webrtcSecret must fail validation
+  const badWebrtc = validateAndGenerateExtensionConfig(
+    [sampleExt("101", { webrtcSecret: "BadWebRtc\n[evil]\ntype=auth" })],
+    { externalIp: "127.0.0.1" },
+  );
+  assert.equal(badWebrtc.valid, false);
+});

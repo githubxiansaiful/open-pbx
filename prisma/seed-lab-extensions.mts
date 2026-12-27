@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { PrismaClient } from "@prisma/client";
-import { encryptSecret } from "../lib/crypto.ts";
+import { encryptSecret, generateSipSecret } from "../lib/crypto.ts";
 
 function loadEnv() {
   const envPath = path.join(process.cwd(), ".env");
@@ -53,7 +53,20 @@ async function main() {
     });
 
     if (existing) {
-      console.log(`[seed:extensions] Extension ${item.number} already exists; skipping.`);
+      if (!existing.webrtcSecretEncrypted) {
+        await prisma.extension.update({
+          where: { id: existing.id },
+          data: {
+            webrtcSecretEncrypted: encryptSecret(generateSipSecret(20)),
+            webrtcSecretVersion: 1,
+          },
+        });
+        console.log(
+          `[seed:extensions] Backfilled distinct encrypted WebRTC credential for extension ${item.number}.`,
+        );
+      } else {
+        console.log(`[seed:extensions] Extension ${item.number} already exists; skipping.`);
+      }
       continue;
     }
 
@@ -67,6 +80,8 @@ async function main() {
         callerIdNumber: item.number,
         sipUsername: item.number,
         sipSecretEncrypted: encryptSecret(item.secret),
+        webrtcSecretEncrypted: encryptSecret(generateSipSecret(20)),
+        webrtcSecretVersion: 1,
         voicemailEnabled: true,
         voicemailPinEncrypted: item.vmPin ? encryptSecret(item.vmPin) : null,
         outboundPermission: "INTERNAL_ONLY",
