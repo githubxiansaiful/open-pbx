@@ -1,0 +1,96 @@
+name: gta-pbx
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb
+    container_name: gta-pbx-postgres
+    restart: unless-stopped
+    environment:
+      TZ: UTC
+      POSTGRES_DB: ${POSTGRES_DB:-gta_pbx_dev}
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:-gta_pbx_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD is required}
+      GTA_PBX_APP_PASSWORD: ${GTA_PBX_APP_PASSWORD:?GTA_PBX_APP_PASSWORD is required}
+      GTA_PBX_CDR_PASSWORD: ${GTA_PBX_CDR_PASSWORD:?GTA_PBX_CDR_PASSWORD is required}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5434}:5432"
+    volumes:
+      - gta_pbx_pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - gta_pbx_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_SUPERUSER:-gta_pbx_admin} -d ${POSTGRES_DB:-gta_pbx_dev}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  asterisk:
+    build:
+      context: ./infra/asterisk
+      dockerfile: Dockerfile
+      args:
+        ASTERISK_VERSION: ${ASTERISK_VERSION:-22.12.0}
+    image: gta-pbx-asterisk:${ASTERISK_VERSION:-22.12.0}
+    container_name: gta-pbx-asterisk
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TZ: UTC
+      ASTERISK_SIP_PORT: ${ASTERISK_SIP_PORT:-5062}
+      ASTERISK_RTP_START: ${ASTERISK_RTP_START:-10200}
+      ASTERISK_RTP_END: ${ASTERISK_RTP_END:-10300}
+      ASTERISK_EXTERNAL_IP: ${ASTERISK_EXTERNAL_IP:-127.0.0.1}
+      ASTERISK_REINIT_LAB_CONFIG: ${ASTERISK_REINIT_LAB_CONFIG:-false}
+      AMI_USERNAME: ${AMI_USERNAME:-gta_pbx_monitor}
+      AMI_SECRET: ${AMI_SECRET:?AMI_SECRET is required}
+      AMI_PROVISION_USERNAME: ${AMI_PROVISION_USERNAME:-gta_pbx_provision}
+      AMI_PROVISION_SECRET: ${AMI_PROVISION_SECRET:?AMI_PROVISION_SECRET is required}
+      EXT_101_SECRET: ${EXT_101_SECRET:?EXT_101_SECRET is required}
+      EXT_102_SECRET: ${EXT_102_SECRET:?EXT_102_SECRET is required}
+      EXT_101_VM_PIN: ${EXT_101_VM_PIN:?EXT_101_VM_PIN is required}
+      EXT_102_VM_PIN: ${EXT_102_VM_PIN:?EXT_102_VM_PIN is required}
+      POSTGRES_DB: ${POSTGRES_DB:-gta_pbx_dev}
+      GTA_PBX_CDR_PASSWORD: ${GTA_PBX_CDR_PASSWORD:?GTA_PBX_CDR_PASSWORD is required}
+    ports:
+      - "${ASTERISK_SIP_PORT:-5062}:${ASTERISK_SIP_PORT:-5062}/udp"
+      - "${ASTERISK_RTP_START:-10200}-${ASTERISK_RTP_END:-10300}:${ASTERISK_RTP_START:-10200}-${ASTERISK_RTP_END:-10300}/udp"
+      - "127.0.0.1:${AMI_PORT:-5038}:5038/tcp"
+      - "127.0.0.1:${ASTERISK_WS_PORT:-8088}:8088/tcp"
+      - "127.0.0.1:${ASTERISK_WSS_PORT:-8089}:8089/tcp"
+    volumes:
+      - ./storage/asterisk-generated:/etc/asterisk/generated
+      - ./storage/asterisk-sounds:/var/lib/asterisk/sounds/en/custom:ro
+      - ./storage/asterisk-voicemail:/var/spool/asterisk/voicemail
+      - ./storage/asterisk-monitor:/var/spool/asterisk/monitor
+      - gta_pbx_asterisk_spool:/var/spool/asterisk
+      - gta_pbx_asterisk_logs:/var/log/asterisk
+      - gta_pbx_asterisk_db:/var/lib/asterisk/astdb
+    networks:
+      - gta_pbx_internal
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  gta_pbx_internal:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.40.0/24
+
+volumes:
+  gta_pbx_pgdata:
+    name: gta_pbx_pgdata
+  gta_pbx_asterisk_spool:
+    name: gta_pbx_asterisk_spool
+  gta_pbx_asterisk_logs:
+    name: gta_pbx_asterisk_logs
+  gta_pbx_asterisk_db:
+    name: gta_pbx_asterisk_db

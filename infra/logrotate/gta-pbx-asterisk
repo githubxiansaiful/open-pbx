@@ -1,0 +1,19 @@
+# GTA PBX — Asterisk Log Rotation Policy (Linux staging/production host)
+# Install to /etc/logrotate.d/gta-pbx-asterisk on Linux VPS deployments.
+
+/var/log/asterisk/messages
+/var/log/asterisk/security
+/var/log/asterisk/full
+/var/log/asterisk/queue_log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 asterisk asterisk
+    sharedscripts
+    postrotate
+        docker exec gta-pbx-asterisk asterisk -rx "logger reload" >/dev/null 2>&1 || true
+    endscript
+}

@@ -32,6 +32,13 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
+
+# private generated Asterisk configs, encrypted backups & local media storage
+/storage/
+*.gtabkp.enc
+*.key
+*.crt
 
 # vercel
 .vercel
